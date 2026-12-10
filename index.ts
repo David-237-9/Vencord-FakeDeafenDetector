@@ -4,7 +4,6 @@ import definePlugin, { OptionType } from "@utils/types";
 import { SelectedChannelStore, UserStore, VoiceStateStore } from "@webpack/common";
 
 import { checkForUpdates } from "./updateChecker";
-import Settings from "../Vencord-AutoDeleteMessages/settings";
 
 const PLUGIN_NAME_SPACED = "Fake Deafen Detector";
 const PLUGIN_NAME_NO_SPACES = "FakeDeafenDetector";
@@ -22,6 +21,7 @@ interface UserVoiceData {
     username: string;
     notUndeafened: boolean;
     hasRtt: boolean;
+    deafenedVoiceActivity: boolean;
     oldDetection: boolean;
 }
 
@@ -29,7 +29,6 @@ interface VoiceState {
     userId: string;
     channelId?: string | null;
     selfDeaf?: boolean;
-    deaf?: boolean;
 }
 
 interface BadgeInfo {
@@ -166,11 +165,11 @@ function getUsername(userId: string): string {
 }
 
 function isUndeafened(state: VoiceState): boolean {
-    return !state.selfDeaf && !state.deaf;
+    return !state.selfDeaf;
 }
 
 function hasWarningCondition(entry: UserVoiceData): boolean {
-    return !entry.notUndeafened && entry.hasRtt;
+    return (!entry.notUndeafened && entry.hasRtt) || entry.deafenedVoiceActivity;
 }
 
 function upsertVoiceUser(state: VoiceState, assumeUndeafened = false): boolean {
@@ -188,17 +187,25 @@ function upsertVoiceUser(state: VoiceState, assumeUndeafened = false): boolean {
             username,
             notUndeafened: assumeUndeafened || undeafened,
             hasRtt: false,
+            deafenedVoiceActivity: false,
             oldDetection: false
         });
         return true;
     }
 
+    let changed = false;
+
     if ((assumeUndeafened || undeafened) && !existing.notUndeafened) {
         existing.notUndeafened = true;
-        return true;
+        changed = true;
     }
 
-    return false;
+    if (undeafened && existing.deafenedVoiceActivity) {
+        existing.deafenedVoiceActivity = false;
+        changed = true;
+    }
+
+    return changed;
 }
 
 function removeVoiceUser(userId: string): boolean {
@@ -370,20 +377,27 @@ function clearAllBadges() {
     document.querySelectorAll(`[${BADGE_ATTR}="true"]`).forEach(el => el.remove());
 }
 
-function onRttData(username: string /**, rtt: number**/) {
+function onFakeDeafenDetection(username: string, type: "rtt" | "voiceActivity") {
     if (isUsernameIgnored(username)) return;
 
     const entry = voiceUsers.find(u => u.username === username);
     if (!entry) return;
 
     const userId = userIdByUsername.get(entry.username);
-    if (isUserIgnored(userId)) return;
+    if (!userId || isUserIgnored(userId)) return;
 
     let changed = false;
 
-    if (!entry.hasRtt) {
-        entry.hasRtt = true;
-        changed = true;
+    if (type === "rtt") {
+        if (!entry.hasRtt) {
+            entry.hasRtt = true;
+            changed = true;
+        }
+    } else if (type === "voiceActivity") {
+        if (!entry.deafenedVoiceActivity) {
+            entry.deafenedVoiceActivity = true;
+            changed = true;
+        }
     }
 
     if (hasWarningCondition(entry)) {
@@ -392,14 +406,33 @@ function onRttData(username: string /**, rtt: number**/) {
             changed = true;
         }
 
-        if (userId) {
-            persistDetectedUserId(userId);
-        }
+        persistDetectedUserId(userId);
     }
 
     if (changed) {
         scheduleBadgeUpdate();
     }
+}
+
+function onDeafenedVoiceActivity(userId: string) {
+    if (!currentChannelId) return;
+
+    const states = VoiceStateStore.getVoiceStatesForChannel(currentChannelId) ?? {};
+    const state = (Object.values(states) as VoiceState[]).find(
+        s => String(s.userId) === String(userId)
+    );
+
+    // Only detect activity when the user's current voice state says they are deafened.
+    if (!state || !state.selfDeaf) return;
+
+    const username = getUsername(userId);
+
+    const entry = voiceUsers.find(u => u.username === username);
+    if (!entry) return;
+
+    // Reuse the existing RTT warning and badge logic.
+    entry.notUndeafened = false;
+    onFakeDeafenDetection(username, "voiceActivity");
 }
 
 export default definePlugin({
@@ -411,7 +444,7 @@ export default definePlugin({
     settings,
 
     start() {
-        if (Settings.store.checkForUpdates) {
+        if (settings.store.checkForUpdates) {
             checkForUpdates(PLUGIN_NAME_SPACED);
         }
 
@@ -442,6 +475,12 @@ export default definePlugin({
     },
 
     flux: {
+        SPEAKING({ userId, speakingFlags }: { userId: string; speakingFlags: number; }) {
+            // Bit 1 (value 1) = normal voice; ignore 0 (stopped speaking), soundshare-only (2) and priority (4) flags
+            if ((speakingFlags & 1) === 0) return;
+
+            onDeafenedVoiceActivity(String(userId));
+        },
         VOICE_STATE_UPDATES({ voiceStates }: { voiceStates: VoiceState[]; }) {
             if (!Array.isArray(voiceStates)) return;
 
@@ -493,7 +532,7 @@ export default definePlugin({
                     const currentUser = UserStore.getCurrentUser();
                     if (!isUserIgnored(currentUser?.id)) {
                         const me = currentUser?.username ?? "unknown";
-                        onRttData(me /**, Math.round(transport.ping)**/);
+                        onFakeDeafenDetection(me, "rtt");
                     }
                 }
 
@@ -509,7 +548,7 @@ export default definePlugin({
                     if (isUserIgnored(String(userId))) continue;
 
                     const username = UserStore.getUser(String(userId))?.username ?? String(userId);
-                    onRttData(username /**, Math.round(rtt)**/);
+                    onFakeDeafenDetection(username, "rtt");
                 }
             }
         }

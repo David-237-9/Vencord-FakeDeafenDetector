@@ -1,4 +1,4 @@
-# AutoDeleteMessages
+# FakeDeafenDetector
 
 FakeDeafenDetector is a plugin for Vencord that detects when a user is fake deafened.
 
@@ -17,11 +17,20 @@ FakeDeafenDetector is a plugin for Vencord that detects when a user is fake deaf
 
 This is a custom plugin for a Vencord build from source.
 
-1. Pull this repository into `src/userplugins/`.
-2. Quit Discord, rebuild Vencord and inject the new build into your client.
+1. Clone this repository into `src/userplugins`.
+2. Quit Discord, rebuild Vencord, and inject the new build into your client.
 3. Enable **FakeDeafenDetector** in Vencord's plugin settings and configure the desired options.
 
 ## Notes
 
-- The plugin can only detect fake deafened users before they become undeafened and if they joined the voice chat after you. Once a user is undeafened, the plugin will not be able to detect if they were fake deafened or not.
-- The plugin can only detect fake deafened users if they are in the same voice channel as you and someone (you or another user) speaks.
+- The plugin can only detect fake deafened users under certain conditions.
+- Badges are displayed next to detected users in both the voice channel user list and call grid tiles.
+- After a user is detected, the active `👂` emoji stays until they undeafen or leave the channel, after which it transitions to `⚠️` (same call) or `❗` (future calls) if those options are enabled.
+
+## Tip
+
+- If you have Move Members permission, you can test whether a deafened user is fake deafened:
+    1. Move the user to another voice channel.
+    2. Move the user back to your channel.
+    3. Say something in the voice channel.
+    4. Wait about 3 seconds - if the user is fake deafened, the plugin will detect it and show the `👂` emoji next to their name.
