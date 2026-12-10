@@ -303,7 +303,9 @@ function getBadgeInfo(user: { id?: string; username?: string; } | null): BadgeIn
             : null;
     }
 
-    if (resolvedId && storedDetectedUserIds.has(resolvedId)) {
+    const myId = UserStore.getCurrentUser()?.id;
+
+    if (resolvedId && resolvedId !== myId && storedDetectedUserIds.has(resolvedId)) {
         return settings.store.showStoredDetectionEmoji
             ? {
                 emoji: EMOJI_STORED,
@@ -358,7 +360,7 @@ function updateBadges() {
     }
 
     // Call grid tiles (servers and DMs)
-    const overlayTitles = document.querySelectorAll('[class*="overlayTitle_"]');
+    const overlayTitles = document.querySelectorAll('[class*="overlayTitle_"], [class*="experimentOverlayTitle_"]');
     for (const titleBox of overlayTitles) {
         const nameEl = titleBox.querySelector('[class*="overlayTitleText_"]');
         if (!nameEl) continue;
