@@ -75,7 +75,11 @@ let rafId: number | null = null;
 let storageLoadedPromise: Promise<void> | null = null;
 
 function isUserIgnored(userId?: string | null): boolean {
-    return Boolean(userId && recentlyLeftUserIds.includes(String(userId)));
+    if (!userId) return false;
+    const id = String(userId);
+
+    // Ignore bot accounts and users who recently left the channel
+    return Boolean(UserStore.getUser(id)?.bot || recentlyLeftUserIds.includes(id));
 }
 
 function isUsernameIgnored(username: string): boolean {
