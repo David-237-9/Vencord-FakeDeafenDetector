@@ -10,6 +10,7 @@ const PLUGIN_NAME_NO_SPACES = "FakeDeafenDetector";
 const BADGE_ATTR = "data-fake-deafen-detector-badge";
 const DATASTORE_KEY = "FakeDeafenDetector_detectedUsers";
 const LEAVE_COOLDOWN_MS = 3000;
+const VOICE_ACTIVITY_GRACE_MS = 1500;
 
 /** CUSTOMIZE **/
 const EMOJI_LISTENING = "👂";
@@ -18,7 +19,7 @@ const EMOJI_STORED = "❗";
 /** ********* **/
 
 interface UserVoiceData {
-    username: string;
+    userId: string;
     notUndeafened: boolean;
     hasRtt: boolean;
     deafenedVoiceActivity: boolean;
@@ -66,7 +67,7 @@ export const voiceUsers: UserVoiceData[] = [];
 export const recentlyLeftUserIds: string[] = [];
 
 const recentlyLeftTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const userIdByUsername = new Map<string, string>();
+const pendingVoiceActivityTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const storedDetectedUserIds = new Set<string>();
 
 let currentChannelId: string | null = null;
@@ -74,18 +75,29 @@ let observer: MutationObserver | null = null;
 let rafId: number | null = null;
 let storageLoadedPromise: Promise<void> | null = null;
 
-function isUserIgnored(userId?: string | null): boolean {
-    if (!userId) return false;
+function clearPendingVoiceActivity(userId: string) {
     const id = String(userId);
-
-    // Ignore bot accounts and users who recently left the channel
-    return Boolean(UserStore.getUser(id)?.bot || recentlyLeftUserIds.includes(id));
+    const timer = pendingVoiceActivityTimers.get(id);
+    if (timer) {
+        clearTimeout(timer);
+        pendingVoiceActivityTimers.delete(id);
+    }
 }
 
-function isUsernameIgnored(username: string): boolean {
-    const mappedId = userIdByUsername.get(username);
-    if (mappedId && isUserIgnored(mappedId)) return true;
-    return recentlyLeftUserIds.some(id => getUsername(id) === username);
+function clearAllPendingVoiceActivity() {
+    for (const timer of pendingVoiceActivityTimers.values()) {
+        clearTimeout(timer);
+    }
+    pendingVoiceActivityTimers.clear();
+}
+
+function isUserIgnored(userId?: string | null, full: boolean = true): boolean {
+    if (!userId) return false;
+    const id = String(userId);
+    const myId = UserStore.getCurrentUser()?.id;
+
+    // Ignore self, bot accounts and users who recently left the channel (if full check is requested)
+    return Boolean(id === myId || UserStore.getUser(id)?.bot || (full && recentlyLeftUserIds.includes(id)));
 }
 
 function markUserRecentlyLeft(userId: string) {
@@ -154,18 +166,15 @@ function loadStoredDetections(): Promise<void> {
 }
 
 function persistDetectedUserId(userId: string) {
-    if (!userId || isUserIgnored(userId) || storedDetectedUserIds.has(userId)) return;
-    storedDetectedUserIds.add(userId);
+    const id = String(userId);
+    if (!id || isUserIgnored(id) || storedDetectedUserIds.has(id)) return;
+    storedDetectedUserIds.add(id);
 
     loadStoredDetections()
         .then(() => DataStore.set(DATASTORE_KEY, Array.from(storedDetectedUserIds)))
         .catch(err => {
             console.error(`[${PLUGIN_NAME_NO_SPACES}] Failed to save detection:`, err);
         });
-}
-
-function getUsername(userId: string): string {
-    return UserStore.getUser(String(userId))?.username ?? String(userId);
 }
 
 function isUndeafened(state: VoiceState): boolean {
@@ -180,15 +189,12 @@ function upsertVoiceUser(state: VoiceState, assumeUndeafened = false): boolean {
     const userId = String(state.userId);
     if (isUserIgnored(userId)) return false;
 
-    const username = getUsername(userId);
-    userIdByUsername.set(username, userId);
-
     const undeafened = isUndeafened(state);
-    const existing = voiceUsers.find(u => u.username === username);
+    const existing = voiceUsers.find(u => u.userId === userId);
 
     if (!existing) {
         voiceUsers.push({
-            username,
+            userId,
             notUndeafened: assumeUndeafened || undeafened,
             hasRtt: false,
             deafenedVoiceActivity: false,
@@ -204,9 +210,13 @@ function upsertVoiceUser(state: VoiceState, assumeUndeafened = false): boolean {
         changed = true;
     }
 
-    if (undeafened && existing.deafenedVoiceActivity) {
-        existing.deafenedVoiceActivity = false;
-        changed = true;
+    if (undeafened) {
+        clearPendingVoiceActivity(userId);
+
+        if (existing.deafenedVoiceActivity) {
+            existing.deafenedVoiceActivity = false;
+            changed = true;
+        }
     }
 
     return changed;
@@ -214,10 +224,9 @@ function upsertVoiceUser(state: VoiceState, assumeUndeafened = false): boolean {
 
 function removeVoiceUser(userId: string): boolean {
     const id = String(userId);
-    const username = getUsername(id);
-    userIdByUsername.delete(username);
+    clearPendingVoiceActivity(id);
 
-    const index = voiceUsers.findIndex(u => u.username === username);
+    const index = voiceUsers.findIndex(u => u.userId === id);
     if (index !== -1) {
         voiceUsers.splice(index, 1);
         markUserRecentlyLeft(id);
@@ -229,7 +238,7 @@ function removeVoiceUser(userId: string): boolean {
 function syncCurrentChannel(channelId: string | null) {
     currentChannelId = channelId;
     voiceUsers.length = 0;
-    userIdByUsername.clear();
+    clearAllPendingVoiceActivity();
 
     if (channelId) {
         const states = VoiceStateStore.getVoiceStatesForChannel(channelId) ?? {};
@@ -243,7 +252,7 @@ function syncCurrentChannel(channelId: string | null) {
     scheduleBadgeUpdate();
 }
 
-function findUserFromElement(el: Element): { id?: string; username?: string; } | null {
+function findUserIdFromElement(el: Element): string | null {
     const fiberKey = Object.keys(el).find(k => k.startsWith("__reactFiber$"));
     if (!fiberKey) return null;
 
@@ -251,21 +260,20 @@ function findUserFromElement(el: Element): { id?: string; username?: string; } |
     for (let i = 0; i < 25 && fiber; i++) {
         const props = fiber.memoizedProps;
         if (props) {
-            if (props.user?.username || props.user?.id) {
-                return props.user;
+            if (typeof props.user?.id === "string") {
+                return props.user.id;
             }
-            if (props.participant?.user?.username || props.participant?.user?.id) {
-                return props.participant.user;
+            if (typeof props.participant?.user?.id === "string") {
+                return props.participant.user.id;
             }
             if (typeof props.participant?.id === "string") {
-                const u = UserStore.getUser(props.participant.id);
-                if (u) return u;
+                return props.participant.id;
             }
             if (typeof props.voiceState?.userId === "string") {
-                return UserStore.getUser(props.voiceState.userId) ?? { id: props.voiceState.userId };
+                return props.voiceState.userId;
             }
             if (typeof props.userId === "string") {
-                return UserStore.getUser(props.userId) ?? { id: props.userId };
+                return props.userId;
             }
         }
         fiber = fiber.return;
@@ -274,20 +282,14 @@ function findUserFromElement(el: Element): { id?: string; username?: string; } |
     return null;
 }
 
-function getBadgeInfo(user: { id?: string; username?: string; } | null): BadgeInfo | null {
-    if (!user) return null;
+function getBadgeInfo(userId: string | null): BadgeInfo | null {
+    if (!userId) return null;
 
-    const id = user.id ? String(user.id) : null;
-    if (isUserIgnored(id)) return null;
+    const id = String(userId);
+    if (isUserIgnored(id, false)) return null;
 
-    const username = user.username ?? (id ? UserStore.getUser(id)?.username : undefined) ?? id;
-    if (!username || isUsernameIgnored(username)) return null;
-
-    const entry = voiceUsers.find(u => u.username === username || (id && u.username === id));
+    const entry = voiceUsers.find(u => u.userId === id);
     if (!entry) return null;
-
-    const resolvedId = id ?? userIdByUsername.get(entry.username);
-    if (isUserIgnored(resolvedId)) return null;
 
     if (hasWarningCondition(entry)) {
         return settings.store.showActiveEmoji
@@ -307,9 +309,7 @@ function getBadgeInfo(user: { id?: string; username?: string; } | null): BadgeIn
             : null;
     }
 
-    const myId = UserStore.getCurrentUser()?.id;
-
-    if (resolvedId && resolvedId !== myId && storedDetectedUserIds.has(resolvedId)) {
+    if (storedDetectedUserIds.has(id)) {
         return settings.store.showStoredDetectionEmoji
             ? {
                 emoji: EMOJI_STORED,
@@ -359,8 +359,8 @@ function updateBadges() {
         const nameEl = row.querySelector('[class*="username_"]');
         if (!nameEl) continue;
 
-        const user = findUserFromElement(nameEl) ?? findUserFromElement(row);
-        syncBadge(nameEl, getBadgeInfo(user));
+        const userId = findUserIdFromElement(nameEl) ?? findUserIdFromElement(row);
+        syncBadge(nameEl, getBadgeInfo(userId));
     }
 
     // Call grid tiles (servers and DMs)
@@ -369,8 +369,8 @@ function updateBadges() {
         const nameEl = titleBox.querySelector('[class*="overlayTitleText_"]');
         if (!nameEl) continue;
 
-        const user = findUserFromElement(nameEl) ?? findUserFromElement(titleBox);
-        syncBadge(nameEl, getBadgeInfo(user));
+        const userId = findUserIdFromElement(nameEl) ?? findUserIdFromElement(titleBox);
+        syncBadge(nameEl, getBadgeInfo(userId));
     }
 }
 
@@ -383,14 +383,12 @@ function clearAllBadges() {
     document.querySelectorAll(`[${BADGE_ATTR}="true"]`).forEach(el => el.remove());
 }
 
-function onFakeDeafenDetection(username: string, type: "rtt" | "voiceActivity") {
-    if (isUsernameIgnored(username)) return;
+function onFakeDeafenDetection(userId: string, type: "rtt" | "voiceActivity") {
+    const id = String(userId);
+    if (!id || isUserIgnored(id)) return;
 
-    const entry = voiceUsers.find(u => u.username === username);
+    const entry = voiceUsers.find(u => u.userId === id);
     if (!entry) return;
-
-    const userId = userIdByUsername.get(entry.username);
-    if (!userId || isUserIgnored(userId)) return;
 
     let changed = false;
 
@@ -412,7 +410,7 @@ function onFakeDeafenDetection(username: string, type: "rtt" | "voiceActivity") 
             changed = true;
         }
 
-        persistDetectedUserId(userId);
+        persistDetectedUserId(id);
     }
 
     if (changed) {
@@ -423,22 +421,39 @@ function onFakeDeafenDetection(username: string, type: "rtt" | "voiceActivity") 
 function onDeafenedVoiceActivity(userId: string) {
     if (!currentChannelId) return;
 
+    const id = String(userId);
+    if (isUserIgnored(id)) return;
+
     const states = VoiceStateStore.getVoiceStatesForChannel(currentChannelId) ?? {};
     const state = (Object.values(states) as VoiceState[]).find(
-        s => String(s.userId) === String(userId)
+        s => String(s.userId) === id
     );
 
-    // Only detect activity when the user's current voice state says they are deafened.
+    // Only schedule if the user's current voice state says they are deafened
     if (!state || !state.selfDeaf) return;
 
-    const username = getUsername(userId);
+    // Avoid resetting the timer if a check is already pending
+    if (pendingVoiceActivityTimers.has(id)) return;
 
-    const entry = voiceUsers.find(u => u.username === username);
-    if (!entry) return;
+    const timer = setTimeout(() => {
+        pendingVoiceActivityTimers.delete(id);
 
-    // Reuse the existing RTT warning and badge logic.
-    entry.notUndeafened = false;
-    onFakeDeafenDetection(username, "voiceActivity");
+        if (!currentChannelId || isUserIgnored(id)) return;
+
+        // Re-verify the user is still in the channel and still deafened after the grace period
+        const latestStates = VoiceStateStore.getVoiceStatesForChannel(currentChannelId) ?? {};
+        const latestState = (Object.values(latestStates) as VoiceState[]).find(s => String(s.userId) === id);
+
+        if (!latestState || !latestState.selfDeaf) return;
+
+        const entry = voiceUsers.find(u => u.userId === id);
+        if (!entry) return;
+
+        entry.notUndeafened = false;
+        onFakeDeafenDetection(id, "voiceActivity");
+    }, VOICE_ACTIVITY_GRACE_MS);
+
+    pendingVoiceActivityTimers.set(id, timer);
 }
 
 export default definePlugin({
@@ -473,9 +488,9 @@ export default definePlugin({
         }
         clearAllBadges();
         clearRecentlyLeftUsers();
+        clearAllPendingVoiceActivity();
         currentChannelId = null;
         voiceUsers.length = 0;
-        userIdByUsername.clear();
         storedDetectedUserIds.clear();
         storageLoadedPromise = null;
     },
@@ -483,7 +498,10 @@ export default definePlugin({
     flux: {
         SPEAKING({ userId, speakingFlags }: { userId: string; speakingFlags: number; }) {
             // Bit 1 (value 1) = normal voice; ignore 0 (stopped speaking), soundshare-only (2) and priority (4) flags
-            if ((speakingFlags & 1) === 0) return;
+            if ((speakingFlags & 1) === 0) {
+                // clearPendingVoiceActivity(userId); // This would prevent catching small bursts of voice activity
+                return;
+            }
 
             onDeafenedVoiceActivity(String(userId));
         },
@@ -533,15 +551,6 @@ export default definePlugin({
                 const transport = stats?.transport;
                 if (!transport) continue;
 
-                // Own RTT from Transport
-                if (typeof transport.ping === "number" && transport.ping >= 0) {
-                    const currentUser = UserStore.getCurrentUser();
-                    if (!isUserIgnored(currentUser?.id)) {
-                        const me = currentUser?.username ?? "unknown";
-                        onFakeDeafenDetection(me, "rtt");
-                    }
-                }
-
                 // Other users' RTT from Transport (receiverReports)
                 const reports = Array.isArray(transport.receiverReports)
                     ? transport.receiverReports
@@ -553,8 +562,7 @@ export default definePlugin({
                     if (!userId || typeof rtt !== "number") continue;
                     if (isUserIgnored(String(userId))) continue;
 
-                    const username = UserStore.getUser(String(userId))?.username ?? String(userId);
-                    onFakeDeafenDetection(username, "rtt");
+                    onFakeDeafenDetection(String(userId), "rtt");
                 }
             }
         }
