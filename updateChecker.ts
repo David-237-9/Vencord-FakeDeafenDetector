@@ -2,7 +2,7 @@ import { showNotification } from "@api/Notifications";
 import { Logger } from "@utils/Logger";
 
 /** EDIT **/
-const CURRENT_VERSION = "1.1.1";
+const CURRENT_VERSION = "1.2.0";
 /** **** **/
 
 /** DO NOT EDIT **/

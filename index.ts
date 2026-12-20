@@ -1,7 +1,9 @@
 import * as DataStore from "@api/DataStore";
 import { definePluginSettings } from "@api/Settings";
 import definePlugin, { OptionType } from "@utils/types";
-import { SelectedChannelStore, UserStore, VoiceStateStore } from "@webpack/common";
+import { showNotification } from "@api/Notifications";
+import { Button } from "@components/Button";
+import { Alerts, React, SelectedChannelStore, UserStore, VoiceStateStore } from "@webpack/common";
 
 import { checkForUpdates } from "./updateChecker";
 
@@ -60,6 +62,11 @@ const settings = definePluginSettings({
         description: `Show the ${EMOJI_STORED} emoji when a user was detected fake deafened in a previous call`,
         default: true,
         onChange: () => scheduleBadgeUpdate()
+    },
+    clearStoredUsers: {
+        type: OptionType.COMPONENT,
+        description: "Delete all stored users detected as fake deafened in previous calls.",
+        component: ClearStoredUsersButton,
     }
 });
 
@@ -74,6 +81,63 @@ let currentChannelId: string | null = null;
 let observer: MutationObserver | null = null;
 let rafId: number | null = null;
 let storageLoadedPromise: Promise<void> | null = null;
+let storageVersion = 0;
+let storageOpQueue: Promise<unknown> = Promise.resolve();
+
+function ClearStoredUsersButton() {
+    const [count, setCount] = React.useState<number>(storedDetectedUserIds.size);
+    const [clearing, setClearing] = React.useState(false);
+
+    React.useEffect(() => {
+        let active = true;
+        loadStoredDetections().then(() => {
+            if (active) setCount(storedDetectedUserIds.size);
+        });
+        return () => {
+            active = false;
+        };
+    }, []);
+
+    const handleConfirmClear = async () => {
+        setClearing(true);
+        try {
+            await clearStoredUsers();
+            setCount(storedDetectedUserIds.size);
+            showNotification({
+                title: PLUGIN_NAME_SPACED,
+                body: "Cleared all stored fake deafen detections.",
+            });
+        } catch {
+            showNotification({
+                title: PLUGIN_NAME_SPACED,
+                body: "Failed to clear stored detections. Check console for details.",
+            });
+        } finally {
+            setClearing(false);
+        }
+    };
+
+    const handleClick = () => {
+        Alerts.show({
+            title: "Clear Stored Users?",
+            body: `This will permanently delete ${count} stored user${count === 1 ? "" : "s"} detected in previous calls.`,
+            confirmText: "Delete All",
+            cancelText: "Cancel",
+            onConfirm: handleConfirmClear,
+        });
+    };
+
+    return React.createElement(
+        Button,
+        {
+            variant: "dangerPrimary",
+            size: "small",
+            disabled: clearing || count === 0,
+            onClick: handleClick,
+        },
+        clearing ? "Clearing..." : `Clear Stored Users (${count})`
+    );
+}
 
 function clearPendingVoiceActivity(userId: string) {
     const id = String(userId);
@@ -145,8 +209,10 @@ function clearRecentlyLeftUsers() {
 
 function loadStoredDetections(): Promise<void> {
     if (!storageLoadedPromise) {
+        const version = storageVersion;
         storageLoadedPromise = DataStore.get<string[]>(DATASTORE_KEY)
             .then(saved => {
+                if (version !== storageVersion) return;
                 if (Array.isArray(saved)) {
                     let changed = false;
                     for (const id of saved) {
@@ -170,11 +236,36 @@ function persistDetectedUserId(userId: string) {
     if (!id || isUserIgnored(id) || storedDetectedUserIds.has(id)) return;
     storedDetectedUserIds.add(id);
 
-    loadStoredDetections()
-        .then(() => DataStore.set(DATASTORE_KEY, Array.from(storedDetectedUserIds)))
+    const version = storageVersion;
+    storageOpQueue = storageOpQueue
+        .catch(() => undefined)
+        .then(async () => {
+            await loadStoredDetections();
+            if (version !== storageVersion) return;
+            await DataStore.set(DATASTORE_KEY, Array.from(storedDetectedUserIds));
+        })
         .catch(err => {
             console.error(`[${PLUGIN_NAME_NO_SPACES}] Failed to save detection:`, err);
         });
+}
+
+export async function clearStoredUsers(): Promise<void> {
+    storageVersion++;
+    storedDetectedUserIds.clear();
+    storageLoadedPromise = Promise.resolve();
+    scheduleBadgeUpdate();
+
+    const op = storageOpQueue
+        .catch(() => undefined)
+        .then(() => DataStore.del(DATASTORE_KEY));
+    storageOpQueue = op;
+
+    try {
+        await op;
+    } catch (err) {
+        console.error(`[${PLUGIN_NAME_NO_SPACES}] Failed to clear stored detections:`, err);
+        throw err;
+    }
 }
 
 function isUndeafened(state: VoiceState): boolean {
@@ -491,6 +582,7 @@ export default definePlugin({
         clearAllPendingVoiceActivity();
         currentChannelId = null;
         voiceUsers.length = 0;
+        storageVersion++;
         storedDetectedUserIds.clear();
         storageLoadedPromise = null;
     },
